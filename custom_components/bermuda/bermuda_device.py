@@ -72,6 +72,7 @@ from .const import (
     MOVEMENT_STATE_SETTLING,
     MOVEMENT_STATE_STATIONARY,
 )
+from .registry_compat import owner_domain, scanner_matches
 from .util import is_mac_address, mac_math_offset, normalize_address, normalize_mac
 
 if TYPE_CHECKING:
@@ -412,7 +413,7 @@ class BermudaDevice:
         # scanner_devreg_bt: DeviceEntry from HA's device_registry from Bluetooth integration
         # scanner_devreg_mac: DeviceEntry from HA's *other* integrations, like ESPHome, Shelly.
 
-        connlist = set()  # For macthing against device_registry connections
+        connlist = set()  # For matching against device_registry connections
         maclist = set()  # For matching against device_registry identifier
 
         # The device registry devices for the bluetooth and ESPHome/Shelly devices.
@@ -443,32 +444,23 @@ class BermudaDevice:
 
                 maclist.add(altmac_norm)
 
-        # Requires 2025.3
-        # Note: get_entries() is a generator that yields the same DeviceEntry
-        # once for EACH matching connection. Since connlist contains many variants
-        # (offsets x formats x cases), we must deduplicate by device entry ID.
-        devreg_seen_ids: set[str] = set()
         devreg_stringlist = ""  # for debug logging
-        for devreg_device in self._coordinator.dr.devices.get_entries(None, connections=connlist):
-            if devreg_device.id in devreg_seen_ids:
-                continue
-            devreg_seen_ids.add(devreg_device.id)
+        matches = scanner_matches(
+            self._coordinator.hass, self._coordinator.dr, connlist,
+            ("bluetooth", "esphome", "shelly"),
+        )
+        for devreg_device in matches:
             devreg_stringlist += f"** {devreg_device.name_by_user or devreg_device.name}\n"
-            # Two-pass classification: first determine what connection types
-            # this device has, then classify accordingly. A device with BOTH
-            # "bluetooth" and "mac" connections is a BT device with a polluted
-            # "mac" entry (from old Bermuda code) — classify as BT only.
-            has_bt_conn = False
+            domain = owner_domain(self._coordinator.hass, devreg_device)
             bt_addr: str | None = None
             mac_addr: str | None = None
             for conn in devreg_device.connections:
                 if conn[0] == "bluetooth":
-                    has_bt_conn = True
                     bt_addr = conn[1].lower()
                 elif conn[0] == "mac":
                     mac_addr = conn[1].lower()
 
-            if has_bt_conn and bt_addr is not None:
+            if domain == "bluetooth" and bt_addr is not None:
                 # Bluetooth component's device!
                 # Prefer entries with area_id or name_by_user (richer metadata)
                 # over entries without, since HA's Bluetooth integration auto-creates
@@ -476,30 +468,15 @@ class BermudaDevice:
                 if scanner_devreg_bt is None or _is_better_entry(devreg_device, scanner_devreg_bt):
                     scanner_devreg_bt = devreg_device
                     scanner_devreg_bt_address = bt_addr
-            elif mac_addr is not None:
-                # ESPHome, Shelly — only if device does NOT have "bluetooth"
-                # connection. Devices with both are BT devices with polluted
-                # "mac" entries and must not be classified as ESPHome/Shelly.
+            elif domain in ("esphome", "shelly") and mac_addr is not None:
                 if scanner_devreg_mac is None or _is_better_entry(devreg_device, scanner_devreg_mac):
                     scanner_devreg_mac = devreg_device
                     scanner_devreg_mac_address = mac_addr
 
-        # Clean up polluted "mac" connections from BT devices.
-        # Old Bermuda code incorrectly added CONNECTION_NETWORK_MAC with the
-        # BLE MAC address to BT devices via async_get_or_create(). HA merged
-        # this into the BT device, creating a stale "mac" connection that
-        # causes misclassification. Remove it so future lookups are correct.
-        if scanner_devreg_bt is not None:
-            clean_conns = frozenset(c for c in scanner_devreg_bt.connections if c[0] != "mac")
-            if clean_conns != scanner_devreg_bt.connections:
-                _LOGGER.info(
-                    "Cleaning polluted 'mac' connection from BT device %s (%s)",
-                    scanner_devreg_bt.name,
-                    scanner_devreg_bt.id,
-                )
-                self._coordinator.dr.async_update_device(scanner_devreg_bt.id, new_connections=clean_conns)
+        # Device registry ownership is per config entry. Never rewrite another
+        # integration's connections; matching above classifies by owner instead.
 
-        devreg_count = len(devreg_seen_ids)
+        devreg_count = len(matches)
         if devreg_count not in (1, 2, 3):
             # We expect just the bt, or bt and another like esphome/shelly, or
             # two bt's and shelly/esphome, the second bt being the alternate

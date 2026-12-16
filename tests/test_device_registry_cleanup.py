@@ -13,9 +13,10 @@ pytestmark = pytest.mark.asyncio
 
 
 @pytest.fixture
-def coordinator(hass: HomeAssistant) -> BermudaDataUpdateCoordinator:
+def coordinator(hass: HomeAssistant, mock_bermuda_entry: MockConfigEntry) -> BermudaDataUpdateCoordinator:
     """Create a minimal coordinator for registry cleanup tests."""
     coordinator = BermudaDataUpdateCoordinator.__new__(BermudaDataUpdateCoordinator)
+    coordinator.config_entry = mock_bermuda_entry
     coordinator.hass = hass
     coordinator.dr = dr.async_get(hass)
     return coordinator
@@ -127,3 +128,55 @@ async def test_cleanup_handles_connection_collision_gracefully(
     assert refreshed_other.connections == {
         (dr.CONNECTION_NETWORK_MAC, normalize_mac("11:22:33:44:55:66")),
     }
+
+
+async def test_foreign_entry_with_bermuda_identifier_is_untouched(
+    coordinator: BermudaDataUpdateCoordinator, hass: HomeAssistant
+) -> None:
+    """A copied identifier does not give Bermuda ownership of another integration's record."""
+    foreign = MockConfigEntry(domain="esphome")
+    foreign.add_to_hass(hass)
+    device = coordinator.dr.async_get_or_create(
+        config_entry_id=foreign.entry_id,
+        identifiers={(DOMAIN, "foreign")},
+        connections={("mac", "AA-BB-CC-DD-EE-FF")},
+    )
+    await coordinator.async_cleanup_device_registry_connections()
+    assert coordinator.dr.async_get(device.id) is device
+
+
+async def test_scanner_owner_order_and_duplicates(hass: HomeAssistant) -> None:
+    """Ignore foreign and missing owners regardless of result order."""
+    from unittest.mock import MagicMock
+
+    from custom_components.bermuda.registry_compat import scanner_device, scanner_matches
+
+    registry = MagicMock()
+    records = []
+    for domain in ("unifi", "bermuda", "bluetooth", "esphome", "esphome", "shelly"):
+        entry = MockConfigEntry(domain=domain)
+        entry.add_to_hass(hass)
+        record = MagicMock(config_entry_id=entry.entry_id, id=str(len(records)), area_id=None, name_by_user=None)
+        records.append(record)
+    records[4].area_id = "test_area"
+    missing = MagicMock(config_entry_id="missing")
+    connections = {("mac", "aa:bb:cc:dd:ee:ff")}
+    for order in (records, list(reversed(records))):
+        registry.async_get_devices.return_value = [missing, *order, records[4]]
+        assert scanner_device(hass, registry, connections) is records[4]
+        assert scanner_matches(hass, registry, connections, ("bluetooth", "esphome")) == [
+            records[2],
+            records[4],
+            records[3],
+        ]
+    registry.async_get_devices.return_value = records[:2]
+    assert scanner_device(hass, registry, connections) is None
+
+
+async def test_legacy_entities_are_preserved(coordinator: BermudaDataUpdateCoordinator) -> None:
+    """Changing address formats cannot silently remove an entity."""
+    from unittest.mock import MagicMock
+
+    coordinator.er = MagicMock()
+    assert coordinator.cleanup_old_entities_for_device("previous", "current") == 0
+    coordinator.er.async_remove.assert_not_called()

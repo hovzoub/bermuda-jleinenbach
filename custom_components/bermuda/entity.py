@@ -22,6 +22,7 @@ from .const import (
     DOMAIN_GOOGLEFINDMY,
     DOMAIN_PRIVATE_BLE_DEVICE,
 )
+from .registry_compat import scanner_device
 from .util import is_mac_address, mac_math_offset, normalize_mac
 
 if TYPE_CHECKING:
@@ -34,7 +35,7 @@ class BermudaEntity(CoordinatorEntity):
     """
     Co-ordinator for Bermuda data.
 
-    Gathers the device infor for receivers and transmitters, calculates
+    Gathers the device info for receivers and transmitters, calculates
     distances etc.
     """
 
@@ -78,7 +79,7 @@ class BermudaEntity(CoordinatorEntity):
         or an older, cached value. Helps to reduce excess sensor churn without compromising latency.
 
         Mostly suitable for MEASUREMENTS, but should work with strings, too.
-        If interval is specified the cache will use that (in seconds), otherwise the deafult is
+        If interval is specified the cache will use that (in seconds), otherwise the default is
         the CONF_UPPDATE_INTERVAL (typically suitable for fast-close slow-far sensors)
         """
         if interval is not None:
@@ -153,8 +154,10 @@ class BermudaEntity(CoordinatorEntity):
 
             # Priority 1: ESPHome/Shelly via WiFi MAC connection
             if self._device.address_wifi_mac:
-                candidate = self.dr.async_get_device(
-                    connections={(dr.CONNECTION_NETWORK_MAC, normalize_mac(self._device.address_wifi_mac))}
+                candidate = scanner_device(
+                    self.coordinator.hass,
+                    self.dr,
+                    connections={(dr.CONNECTION_NETWORK_MAC, normalize_mac(self._device.address_wifi_mac))},
                 )
                 # Verify it's NOT a BT device with a polluted "mac" connection
                 if candidate is not None and not any(c[0] == "bluetooth" for c in candidate.connections):
@@ -177,7 +180,9 @@ class BermudaEntity(CoordinatorEntity):
                         alt_mac_norm = normalize_mac(alt_mac)
                     except ValueError:
                         continue
-                    candidate = self.dr.async_get_device(connections={(dr.CONNECTION_NETWORK_MAC, alt_mac_norm)})
+                    candidate = scanner_device(
+                        self.coordinator.hass, self.dr, connections={(dr.CONNECTION_NETWORK_MAC, alt_mac_norm)}
+                    )
                     if (
                         candidate is not None
                         and candidate.identifiers
@@ -190,7 +195,9 @@ class BermudaEntity(CoordinatorEntity):
             # This is the last resort — entry_id often points to the BT
             # device, which is acceptable if no ESPHome device was found.
             if congealment_device is None and self._device.entry_id:
-                congealment_device = self.dr.async_get(self._device.entry_id)
+                fallback = self.dr.async_get(self._device.entry_id)
+                if fallback is not None and not isinstance(fallback, dr.ChildDeviceEntry):
+                    congealment_device = fallback
 
             if congealment_device is not None and congealment_device.identifiers:
                 return DeviceInfo(
@@ -308,7 +315,9 @@ class BermudaEntity(CoordinatorEntity):
             # Priority 1: BLE MAC (works for merged and unmerged devices)
             ble_mac = source_dev.address_ble_mac or source_dev.address
             try:
-                candidate = self.dr.async_get_device(connections={(dr.CONNECTION_BLUETOOTH, normalize_mac(ble_mac))})
+                candidate = scanner_device(
+                    self.coordinator.hass, self.dr, connections={(dr.CONNECTION_BLUETOOTH, normalize_mac(ble_mac))}
+                )
             except ValueError:
                 candidate = None
             if candidate is not None and candidate.identifiers:
@@ -317,8 +326,10 @@ class BermudaEntity(CoordinatorEntity):
             # Priority 2: WiFi MAC
             if source_dev.address_wifi_mac:
                 try:
-                    candidate = self.dr.async_get_device(
-                        connections={(dr.CONNECTION_NETWORK_MAC, normalize_mac(source_dev.address_wifi_mac))}
+                    candidate = scanner_device(
+                        self.coordinator.hass,
+                        self.dr,
+                        connections={(dr.CONNECTION_NETWORK_MAC, normalize_mac(source_dev.address_wifi_mac))},
                     )
                 except ValueError:
                     candidate = None

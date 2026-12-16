@@ -138,6 +138,21 @@ class TestBermudaEntityUniqueId:
         assert entity.unique_id is None
 
 
+def _with_registry_owner(entity: BermudaEntity) -> None:
+    """Give synthetic devices a config entry and support multi-result registry lookups."""
+    entity.coordinator = MagicMock()
+    entity.coordinator.hass.config_entries.async_get_entry.side_effect = lambda key: MagicMock(domain=key)
+
+    def lookup(**kwargs: object) -> list[MagicMock]:
+        record = entity.dr.async_get_device(**kwargs)
+        if record is None:
+            return []
+        record.config_entry_id = next((domain for domain, _ in record.identifiers), "esphome")
+        return [record]
+
+    entity.dr.async_get_devices.side_effect = lookup
+
+
 class TestBermudaEntityDeviceInfo:
     """Tests for BermudaEntity device_info property."""
 
@@ -174,6 +189,7 @@ class TestBermudaEntityDeviceInfo:
         entity = object.__new__(BermudaEntity)
         entity._device = mock_device
         entity.dr = mock_dr
+        _with_registry_owner(entity)
         entity._scanner_entity = scanner_entity
 
         return entity
@@ -686,6 +702,7 @@ class TestScannerPollutionFix:
         entity = object.__new__(BermudaEntity)
         entity._device = mock_device
         entity.dr = mock_dr
+        _with_registry_owner(entity)
         entity._scanner_entity = True
 
         return entity
@@ -1191,6 +1208,7 @@ class TestDualRoleDeviceInfo:
         entity = object.__new__(BermudaEntity)
         entity._device = mock_device
         entity.dr = mock_dr
+        _with_registry_owner(entity)
         entity._scanner_entity = scanner_entity
 
         return entity
@@ -1284,8 +1302,8 @@ class TestCleanupEmptyBermudaDevices:
         return entry
 
     @pytest.mark.asyncio
-    async def test_removes_empty_bermuda_device(self) -> None:
-        """Test that empty Bermuda devices are removed."""
+    async def test_preserves_empty_bermuda_device(self) -> None:
+        """An absent device may be in use again after a restart."""
         from custom_components.bermuda.coordinator import BermudaDataUpdateCoordinator
 
         coordinator = self._make_coordinator()
@@ -1299,7 +1317,7 @@ class TestCleanupEmptyBermudaDevices:
         ):
             await BermudaDataUpdateCoordinator.async_cleanup_empty_bermuda_devices(coordinator)
 
-        coordinator.dr.async_remove_device.assert_called_once_with("dev1")
+        coordinator.dr.async_remove_device.assert_not_called()
 
     @pytest.mark.asyncio
     async def test_keeps_device_with_entities(self) -> None:

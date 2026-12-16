@@ -3,7 +3,7 @@
   "config": {
     "step": {
       "user": {
-        "title": "Bermuda BLE Trilateration",
+        "title": "Bermuda BLE Trilateration + Google Find My (FMDN)",
         "description": "Als je hulp nodig hebt met de configuratie, kijk dan op onze [GitHub pagina]({github_url})",
         "data": {
           "username": "Gebruikersnaam",
@@ -181,6 +181,16 @@
         "redact": {
           "name": "Redact",
           "description": "Stel deze waarde in op `TRUE` om ervoor te zorgen dat MAC-adressen in de uitvoer worden onleesbaar gemaakt vanwege de privacy."
+        }
+      }
+    },
+    "reset_room_auto_learning": {
+      "name": "Automatisch leren van ruimte resetten",
+      "description": "Verwijdert de automatisch geleerde gegevens uit de gedeelde ruimteprofielen van de gekozen gebieden. Training met de knop blijft behouden. Gebruik dit wanneer een apparaat een ruimte een verkeerde plaats heeft geleerd.",
+      "fields": {
+        "area_id": {
+          "name": "Gebieden",
+          "description": "Gebieden waarvan de gedeelde ruimteprofielen moeten worden opgeschoond."
         }
       }
     }

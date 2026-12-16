@@ -7,6 +7,10 @@ types-Pygments
 types-PySocks
 types-aiofiles
 types-cffi
+types-defusedxml
+types-gunicorn
+types-protobuf
+types-pywin32
 types-greenlet
 types-objgraph
 types-openpyxl

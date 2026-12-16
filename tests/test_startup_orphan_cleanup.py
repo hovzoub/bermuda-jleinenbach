@@ -1,5 +1,5 @@
 """
-Regression tests: the orphan cleanup must only remove entities whose device is really gone.
+Regression tests: report stale IDs while preserving all registry entries.
 
 On a live install every start removed (and then recreated) almost all Bermuda entities:
 
@@ -56,9 +56,10 @@ def _setup(hass: HomeAssistant, unique_ids: list[tuple[str, str]]):
     return coordinator, entities, removed
 
 
-async def _cleanup(hass: HomeAssistant, coordinator) -> None:
-    await coordinator.async_cleanup_orphaned_entities()
+async def _cleanup(hass: HomeAssistant, coordinator) -> list[str]:
+    candidates = await coordinator.async_cleanup_orphaned_entities()
     await hass.async_block_till_done()
+    return candidates
 
 
 async def test_cleanup_skipped_while_bt_ids_loading(hass: HomeAssistant) -> None:
@@ -67,18 +68,20 @@ async def test_cleanup_skipped_while_bt_ids_loading(hass: HomeAssistant) -> None
     coordinator._get_or_create_device("11:22:33:44:55:66")
     coordinator._waitingfor_load_manufacturer_ids = True
 
-    await _cleanup(hass, coordinator)
+    candidates = await _cleanup(hass, coordinator)
 
     assert removed == []
+    assert candidates == []
 
 
 async def test_cleanup_skipped_with_empty_device_list(hass: HomeAssistant) -> None:
     """An empty device list is never evidence that every entity is orphaned."""
     coordinator, _, removed = _setup(hass, [("device_tracker", MAC)])
 
-    await _cleanup(hass, coordinator)
+    candidates = await _cleanup(hass, coordinator)
 
     assert removed == []
+    assert candidates == []
 
 
 async def test_cleanup_keeps_ibeacon_per_scanner_entities(hass: HomeAssistant) -> None:
@@ -95,9 +98,10 @@ async def test_cleanup_keeps_ibeacon_per_scanner_entities(hass: HomeAssistant) -
     )
     coordinator._get_or_create_device(IBEACON)
 
-    await _cleanup(hass, coordinator)
+    candidates = await _cleanup(hass, coordinator)
 
     assert removed == []
+    assert candidates == []
 
 
 async def test_cleanup_keeps_scanner_entities_keyed_by_wifi_mac(hass: HomeAssistant) -> None:
@@ -105,19 +109,21 @@ async def test_cleanup_keeps_scanner_entities_keyed_by_wifi_mac(hass: HomeAssist
     coordinator, _, removed = _setup(hass, [("binary_sensor", f"{SCANNER_WIFI}_scanner_online")])
     coordinator._get_or_create_device(SCANNER_BLE).address_wifi_mac = SCANNER_WIFI
 
-    await _cleanup(hass, coordinator)
+    candidates = await _cleanup(hass, coordinator)
 
     assert removed == []
+    assert candidates == []
 
 
-async def test_cleanup_still_removes_real_orphans(hass: HomeAssistant) -> None:
-    """Entities of addresses that no device has are still removed."""
+async def test_cleanup_reports_real_orphans(hass: HomeAssistant) -> None:
+    """Entities of addresses that no device has are reported for review."""
     coordinator, entities, removed = _setup(hass, [("device_tracker", MAC), ("sensor", f"{MAC}_{SCANNER_BLE}_range")])
     coordinator._get_or_create_device("11:22:33:44:55:66")
 
-    await _cleanup(hass, coordinator)
+    candidates = await _cleanup(hass, coordinator)
 
-    assert sorted(removed) == sorted(entities)
+    assert removed == []
+    assert sorted(candidates) == sorted(entities)
 
 
 async def test_setup_defers_cleanup(hass: HomeAssistant) -> None:
@@ -189,9 +195,10 @@ async def test_cleanup_keeps_per_scanner_entities_of_one_device(hass: HomeAssist
     coordinator._get_or_create_device(MAC)
     _attach_to_one_device(hass, coordinator)
 
-    await _cleanup(hass, coordinator)
+    candidates = await _cleanup(hass, coordinator)
 
     assert removed == []
+    assert candidates == []
 
 
 async def test_cleanup_keeps_entities_of_scanner_tracked_as_device(hass: HomeAssistant) -> None:
@@ -217,9 +224,10 @@ async def test_cleanup_keeps_entities_of_scanner_tracked_as_device(hass: HomeAss
     coordinator._get_or_create_device(SCANNER_BLE).address_wifi_mac = SCANNER_WIFI
     _attach_to_one_device(hass, coordinator)
 
-    await _cleanup(hass, coordinator)
+    candidates = await _cleanup(hass, coordinator)
 
     assert removed == []
+    assert candidates == []
 
 
 async def test_cleanup_keeps_live_prefix_of_scanner_duplicates(hass: HomeAssistant) -> None:
@@ -246,9 +254,10 @@ async def test_cleanup_keeps_live_prefix_of_scanner_duplicates(hass: HomeAssista
     scanner.unique_id = SCANNER_WIFI
     _attach_to_one_device(hass, coordinator)
 
-    await _cleanup(hass, coordinator)
+    candidates = await _cleanup(hass, coordinator)
 
-    assert sorted(removed) == sorted([entities[0], entities[2]])
+    assert removed == []
+    assert sorted(candidates) == sorted([entities[0], entities[2]])
 
 
 async def test_cleanup_keeps_disabled_live_entity_over_enabled_stale_copy(hass: HomeAssistant) -> None:
@@ -257,7 +266,7 @@ async def test_cleanup_keeps_disabled_live_entity_over_enabled_stale_copy(hass: 
 
     A scanner moved from its BLE to its WiFi prefix: the user had enabled the old diagnostic
     entity, the new one is disabled by default. The stale copy only shows unavailable, and
-    the live unique_id is the one the platforms create, so the stale copy is removed.
+    the live unique_id is the one the platforms create, so the stale copy is reported.
     """
     coordinator, entities, removed = _setup(
         hass,
@@ -272,9 +281,10 @@ async def test_cleanup_keeps_disabled_live_entity_over_enabled_stale_copy(hass: 
     scanner.unique_id = SCANNER_WIFI
     _attach_to_one_device(hass, coordinator)
 
-    await _cleanup(hass, coordinator)
+    candidates = await _cleanup(hass, coordinator)
 
-    assert removed == [entities[0]]
+    assert removed == []
+    assert candidates == [entities[0]]
 
 
 async def test_cleanup_keeps_ibeacon_on_tracked_scanner_device(hass: HomeAssistant) -> None:
@@ -305,9 +315,10 @@ async def test_cleanup_keeps_ibeacon_on_tracked_scanner_device(hass: HomeAssista
     coordinator._get_or_create_device(IBEACON)
     _attach_to_one_device(hass, coordinator)
 
-    await _cleanup(hass, coordinator)
+    candidates = await _cleanup(hass, coordinator)
 
     assert removed == []
+    assert candidates == []
 
 
 async def test_cleanup_keeps_entities_under_device_unique_id(hass: HomeAssistant) -> None:
@@ -316,13 +327,14 @@ async def test_cleanup_keeps_entities_under_device_unique_id(hass: HomeAssistant
     coordinator, _, removed = _setup(hass, [("sensor", registry_mac), ("sensor", f"{registry_mac}_range")])
     coordinator._get_or_create_device(SCANNER_BLE).unique_id = registry_mac
 
-    await _cleanup(hass, coordinator)
+    candidates = await _cleanup(hass, coordinator)
 
     assert removed == []
+    assert candidates == []
 
 
 async def test_cleanup_keeps_exact_case_live_entity_among_duplicates(hass: HomeAssistant) -> None:
-    """A stale copy that differs from the live unique_id only in case is the one removed."""
+    """A stale copy that differs from the live unique_id only in case is the one reported."""
     coordinator, entities, removed = _setup(
         hass,
         [
@@ -334,9 +346,10 @@ async def test_cleanup_keeps_exact_case_live_entity_among_duplicates(hass: HomeA
     coordinator._get_or_create_device(MAC)
     _attach_to_one_device(hass, coordinator)
 
-    await _cleanup(hass, coordinator)
+    candidates = await _cleanup(hass, coordinator)
 
-    assert removed == [entities[0]]
+    assert removed == []
+    assert candidates == [entities[0]]
 
 
 async def test_cleanup_keeps_global_entities(hass: HomeAssistant) -> None:
@@ -353,21 +366,23 @@ async def test_cleanup_keeps_global_entities(hass: HomeAssistant) -> None:
     coordinator._get_or_create_device(MAC)
     _attach_to_one_device(hass, coordinator)
 
-    await _cleanup(hass, coordinator)
+    candidates = await _cleanup(hass, coordinator)
 
     assert removed == []
+    assert candidates == []
 
 
-async def test_cleanup_removes_old_address_format_duplicate(hass: HomeAssistant) -> None:
+async def test_cleanup_reports_old_address_format_duplicate(hass: HomeAssistant) -> None:
     """Same device under an old and a new address: the entity of the unknown address goes."""
     coordinator, entities, removed = _setup(hass, [("sensor", f"{MAC}_floor"), ("sensor", "fmdn:old-format-id_floor")])
     coordinator._get_or_create_device(MAC)
     _attach_to_one_device(hass, coordinator)
 
     with patch.object(coordinator, "_check_address_exists", return_value=True):
-        await _cleanup(hass, coordinator)
+        candidates = await _cleanup(hass, coordinator)
 
-    assert removed == [entities[1]]
+    assert removed == []
+    assert candidates == [entities[1]]
 
 
 def _attach_to_one_device(hass: HomeAssistant, coordinator) -> None:
@@ -469,9 +484,10 @@ async def test_cleanup_keeps_live_entity_when_device_unique_id_is_none(hass: Hom
     coordinator._get_or_create_device(MAC).unique_id = None
     _attach_to_one_device(hass, coordinator)
 
-    await _cleanup(hass, coordinator)
+    candidates = await _cleanup(hass, coordinator)
 
-    assert removed == [entities[0]]
+    assert removed == []
+    assert candidates == [entities[0]]
 
 
 async def test_cleanup_builds_prefix_index_once(hass: HomeAssistant) -> None:
@@ -491,7 +507,8 @@ async def test_cleanup_builds_prefix_index_once(hass: HomeAssistant) -> None:
     with patch.object(
         coordinator, "_build_unique_id_prefix_index", wraps=coordinator._build_unique_id_prefix_index
     ) as build:
-        await _cleanup(hass, coordinator)
+        candidates = await _cleanup(hass, coordinator)
 
     assert build.call_count == 1
-    assert len(removed) == 2
+    assert removed == []
+    assert len(candidates) == 2

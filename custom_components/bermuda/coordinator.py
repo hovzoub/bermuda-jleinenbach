@@ -8,7 +8,6 @@ from datetime import datetime, timedelta
 from typing import TYPE_CHECKING, Any, cast
 
 import aiofiles
-import voluptuous as vol
 import yaml
 from bluetooth_data_tools import monotonic_time_coarse
 from homeassistant.components import bluetooth
@@ -21,14 +20,10 @@ from homeassistant.core import (
     HomeAssistant,
     ServiceCall,
     ServiceResponse,
-    SupportsResponse,
     callback,
 )
 from homeassistant.helpers import (
     area_registry as ar,
-)
-from homeassistant.helpers import (
-    config_validation as cv,
 )
 from homeassistant.helpers import (
     device_registry as dr,
@@ -87,6 +82,7 @@ from .const import (
     DOMAIN,
     DOMAIN_GOOGLEFINDMY,
     EVIDENCE_WINDOW_SECONDS,
+    MATURE_PROFILE_MIN_PAIRS,
     PRUNE_MAX_COUNT,
     PRUNE_TIME_DEFAULT,
     PRUNE_TIME_FMDN,
@@ -284,7 +280,7 @@ class BermudaDataUpdateCoordinator(DataUpdateCoordinator[Any]):
 
         if hasattr(entry, "options"):
             # Firstly, on some calls (specifically during reload after settings changes)
-            # we seem to get called with a non-existant config_entry.
+            # we seem to get called with a non-existent config_entry.
             # Anyway... if we DO have one, convert it to a plain dict so we can
             # serialise it properly when it goes into the device and scanner classes.
             for key, val in entry.options.items():
@@ -306,21 +302,6 @@ class BermudaDataUpdateCoordinator(DataUpdateCoordinator[Any]):
 
         self.devices: dict[str, BermudaDevice] = {}
         # self.updaters: dict[str, BermudaPBDUCoordinator] = {}
-
-        # Register the dump_devices service
-        hass.services.async_register(
-            DOMAIN,
-            "dump_devices",
-            self.service_dump_devices,
-            vol.Schema(
-                {
-                    vol.Optional("addresses"): cv.string,
-                    vol.Optional("configured_devices"): cv.boolean,
-                    vol.Optional("redact"): cv.boolean,
-                }
-            ),
-            SupportsResponse.ONLY,
-        )
 
         # Register for newly discovered / changed BLE devices
         if self.config_entry is not None:
@@ -410,11 +391,11 @@ class BermudaDataUpdateCoordinator(DataUpdateCoordinator[Any]):
 
         - uuid must be four hex chars in a string, or an `int`
 
-        Retreives the manufacturer name from the Bluetooth SIG Member UUID listing,
+        Retrieves the manufacturer name from the Bluetooth SIG Member UUID listing,
         using a cached copy of https://bitbucket.org/bluetooth-SIG/public/src/main/assigned_numbers/uuids/member_uuids.yaml
 
         HOWEVER: Bermuda adds some opinionated overrides for the benefit of user clarity:
-        - Legal entity names may be overriden with well-known brand names
+        - Legal entity names may be overridden with well-known brand names
         - Special-use prefixes may be tagged as such (eg iBeacon etc)
         - Generics can be excluded by setting exclude_generics=True
         """
@@ -530,6 +511,8 @@ class BermudaDataUpdateCoordinator(DataUpdateCoordinator[Any]):
                         except KeyError:
                             pass
 
+                if isinstance(device_entry, dr.ChildDeviceEntry):
+                    return
                 for connection in device_entry.connections:
                     if len(connection) < 2:
                         continue
@@ -583,7 +566,9 @@ class BermudaDataUpdateCoordinator(DataUpdateCoordinator[Any]):
         updated = 0
         registry = self.dr
 
-        for device in list(registry.devices.values()):
+        if self.config_entry is None:
+            return
+        for device in dr.async_entries_for_config_entry(registry, self.config_entry.entry_id):
             # Defensive check: some devices may have malformed identifiers with only 1 element
             # instead of the expected 2-tuple (domain, identifier). Skip those to avoid ValueError.
             if not any(len(ident) == 2 and ident[0] == DOMAIN for ident in device.identifiers):
@@ -818,22 +803,11 @@ class BermudaDataUpdateCoordinator(DataUpdateCoordinator[Any]):
 
         return duplicates_to_remove
 
-    async def async_cleanup_orphaned_entities(self) -> None:
-        """
-        Clean up orphaned Bermuda entities from the entity registry.
-
-        This handles cases where:
-        1. A device was re-discovered with a different address format (e.g., FMDN
-           device_id vs canonical_id change), creating duplicate entities
-        2. A device was removed but its entities weren't properly cleaned up
-        3. Entity unique_ids became invalid due to address normalization changes
-        """
+    async def async_cleanup_orphaned_entities(self) -> list[str]:
+        """Report possible stale IDs without removing absent or disabled devices."""
         registry = self.er
-        removed_count = 0
-        duplicate_count = 0
-
         if self.config_entry is None:
-            return
+            return []
 
         # Without a populated device list every entity looks orphaned. While the
         # Bluetooth ID data loads, _async_update_data() returns early and builds nothing.
@@ -843,11 +817,11 @@ class BermudaDataUpdateCoordinator(DataUpdateCoordinator[Any]):
                 self._waitingfor_load_manufacturer_ids,
                 len(self.devices),
             )
-            return
+            return []
 
         bermuda_entities = er.async_entries_for_config_entry(registry, self.config_entry.entry_id)
         if not bermuda_entities:
-            return
+            return []
 
         # Built once per run instead of scanning all devices for each entity. Valid until the
         # last use below, because no await comes in between and self.devices cannot change.
@@ -869,16 +843,16 @@ class BermudaDataUpdateCoordinator(DataUpdateCoordinator[Any]):
                 entities_by_device_id.setdefault(entity.device_id, []).append(entity)
 
         # Find orphaned entities (address no longer exists)
-        entities_to_remove: list[str] = []
+        candidates: list[str] = []
         for base_address, entities in entities_by_base_address.items():
             if base_address.startswith("BERMUDA_GLOBAL"):
                 continue
 
             if not self._check_address_exists(base_address):
                 for entity in entities:
-                    entities_to_remove.append(entity.entity_id)
+                    candidates.append(entity.entity_id)
                     _LOGGER.debug(
-                        "Marking orphaned entity for removal: %s (base address %s not found)",
+                        "Possible orphan for review: %s (base address %s not found)",
                         entity.entity_id,
                         base_address,
                     )
@@ -888,68 +862,16 @@ class BermudaDataUpdateCoordinator(DataUpdateCoordinator[Any]):
             if len(entities) <= 1:
                 continue
             for entity_id in self._find_duplicate_entities(entities, prefix_index):
-                if entity_id not in entities_to_remove:
-                    entities_to_remove.append(entity_id)
-                    duplicate_count += 1
+                if entity_id not in candidates:
+                    candidates.append(entity_id)
 
-        # Remove marked entities
-        for entity_id in entities_to_remove:
-            try:
-                registry.async_remove(entity_id)
-                removed_count += 1
-            except KeyError:
-                pass
-
-        if removed_count > 0:
-            _LOGGER.info(
-                "Cleaned up %d orphaned/duplicate Bermuda entities (%d orphaned, %d duplicates)",
-                removed_count,
-                removed_count - duplicate_count,
-                duplicate_count,
-            )
-
-        # After entity cleanup, remove empty Bermuda device entries (no entities from any integration).
-        # This handles leftover devices when congealment moved entities to another device.
-        await self.async_cleanup_empty_bermuda_devices()
+        if candidates:
+            _LOGGER.debug("Preserved %d possible orphan or duplicate entities for review", len(candidates))
+        return candidates
 
     async def async_cleanup_empty_bermuda_devices(self) -> None:
-        """
-        Remove Bermuda device registry entries that have no entities.
-
-        After congealment changes (e.g., scanner entities moving to ESPHome device),
-        the old Bermuda device entry may be left empty (zero entities from any
-        integration).  These empty "ghost" devices clutter the UI.
-        """
-        removed_count = 0
-
-        if self.config_entry is None:
-            return
-
-        for device_entry in list(self.dr.devices.values()):
-            # Only consider devices that belong to Bermuda
-            if not any(len(ident) == 2 and ident[0] == DOMAIN for ident in device_entry.identifiers):
-                continue
-
-            # Skip the global Bermuda device
-            if any(ident == (DOMAIN, "BERMUDA_GLOBAL") for ident in device_entry.identifiers):
-                continue
-
-            # Check if this device has ANY entities (from any integration)
-            device_entities = er.async_entries_for_device(self.er, device_entry.id, include_disabled_entities=True)
-            if len(device_entities) == 0:
-                _LOGGER.debug(
-                    "Removing empty Bermuda device: %s (%s)",
-                    device_entry.name,
-                    device_entry.id,
-                )
-                self.dr.async_remove_device(device_entry.id)
-                removed_count += 1
-
-        if removed_count > 0:
-            _LOGGER.info(
-                "Cleaned up %d empty Bermuda device entries",
-                removed_count,
-            )
+        """Preserve device records; removal requires explicit user selection."""
+        return
 
     def check_for_duplicate_entities(self, address: str) -> str | None:
         """
@@ -1014,52 +936,10 @@ class BermudaDataUpdateCoordinator(DataUpdateCoordinator[Any]):
         return None
 
     def cleanup_old_entities_for_device(self, old_address: str, new_address: str) -> int:
-        """
-        Remove entities with an old address format to allow new entities to be created.
-
-        Args:
-        ----
-            old_address: The old device address (used in existing entity unique_ids)
-            new_address: The new device address that will be used for new entities
-
-        Returns:
-        -------
-            Number of entities removed
-
-        """
-        # Guard: config_entry must be set
-        if self.config_entry is None:
-            return 0
-
-        removed_count = 0
-        bermuda_entities = er.async_entries_for_config_entry(self.er, self.config_entry.entry_id)
-
-        for entity in bermuda_entities:
-            if entity.unique_id is None:
-                continue
-
-            if entity.unique_id.startswith(old_address):
-                try:
-                    self.er.async_remove(entity.entity_id)
-                    removed_count += 1
-                    _LOGGER.debug(
-                        "Removed old entity %s (old address: %s, new: %s)",
-                        entity.entity_id,
-                        old_address,
-                        new_address,
-                    )
-                except KeyError:
-                    pass
-
-        if removed_count > 0:
-            _LOGGER.info(
-                "Migrated %d entities from old address %s to new address %s",
-                removed_count,
-                old_address,
-                new_address,
-            )
-
-        return removed_count
+        """Preserve legacy entity IDs for explicit review during address changes."""
+        if self.config_entry is not None and old_address != new_address:
+            _LOGGER.debug("Address changed. Preserving legacy entities for review.")
+        return 0
 
     @callback
     def async_handle_advert(
@@ -1320,18 +1200,20 @@ class BermudaDataUpdateCoordinator(DataUpdateCoordinator[Any]):
 
     async def async_reset_device_training(self, device_address: str) -> bool:
         """
-        Reset all user training data for a device across ALL areas.
+        Reset all training data for a device across ALL areas.
 
-        This is the "nuclear option" for fixing incorrect manual training.
-        It clears all button filter data (Frozen Layers) for this device,
-        reverting to automatic learning (Shadow Learning) only.
+        This is the "nuclear option" for fixing incorrect training. It clears
+        the button filter data (Frozen Layers) and the auto-learned data
+        (Shadow Learning) of this device, so learning starts over.
 
         Use cases:
         - "Ghost Scanner" problem: Device was trained in wrong room
         - User wants to start fresh with automatic learning
         - Incorrect training in rooms that are no longer visible
 
-        The auto-filter data is preserved, providing immediate fallback.
+        Both the button data and the auto-learned data of this device are
+        reset. The shared room profiles are untouched; use the service
+        bermuda.reset_room_auto_learning to clean them.
 
         Args:
         ----
@@ -1371,10 +1253,12 @@ class BermudaDataUpdateCoordinator(DataUpdateCoordinator[Any]):
                     area_id,
                 )
 
+        # No device identity in these records: the address, and the default
+        # device name built from it, are PII (AGENTS.md: redact PII in logs).
+        _LOGGER.info("Reset all training data of a device across %d areas", area_count)
         _LOGGER.info(
-            "Reset all training data for device %s across %d areas",
-            device_address,
-            area_count,
+            "Shared room profiles still contain what this device learned; "
+            "use the service bermuda.reset_room_auto_learning to clean affected areas"
         )
 
         # Persist changes immediately
@@ -1387,14 +1271,78 @@ class BermudaDataUpdateCoordinator(DataUpdateCoordinator[Any]):
             # User will see the reset immediately, but if HA restarts before
             # a successful save, the old training data would be restored.
             _LOGGER.exception(
-                "Failed to persist training reset for device %s. "
-                "Reset is active in memory but may not survive restart.",
-                device_address,
+                "Failed to persist a device training reset. Reset is active in memory but may not survive restart."
             )
             # Still return True - the in-memory reset succeeded
             # Next periodic save or manual action may succeed
 
         return True
+
+    async def async_reset_room_auto_learning(self, area_ids: list[str]) -> dict[str, int]:
+        """
+        Remove the auto-learned data of the shared room profiles of the given areas.
+
+        Button-trained data stays. A room profile without any remaining data is
+        removed, because an empty profile only yields the neutral score 0.5.
+        Nothing is changed before the learning data has been loaded, and the
+        store is only written when samples were actually removed.
+
+        Args:
+        ----
+            area_ids: Home Assistant area ids of the room profiles to clean.
+
+        Returns:
+        -------
+            Number of removed auto-learned samples per area id, or an empty dict
+            if the learning data is not loaded yet.
+
+        """
+        if not self._correlations_loaded:
+            _LOGGER.warning(
+                "Room profile reset for %s ignored: learning data not loaded yet",
+                ", ".join(area_ids),
+            )
+            return {}
+
+        # A repeated id would overwrite its own count with 0 and skip the save.
+        area_ids = list(dict.fromkeys(area_ids))
+        had_mature_profile = any(
+            profile.mature_pair_count >= MATURE_PROFILE_MIN_PAIRS for profile in self.room_profiles.values()
+        )
+        removed: dict[str, int] = {}
+        for area_id in area_ids:
+            room = self.room_profiles.get(area_id)
+            if room is None:
+                removed[area_id] = 0
+                continue
+            removed[area_id] = room.reset_auto_samples()
+            if room.total_samples == 0:
+                del self.room_profiles[area_id]
+
+        _LOGGER.info("Reset auto-learned room profile data: %s", removed)
+
+        if had_mature_profile and not any(
+            profile.mature_pair_count >= MATURE_PROFILE_MIN_PAIRS for profile in self.room_profiles.values()
+        ):
+            _LOGGER.warning(
+                "Room profile reset: no mature room profile is left, so devices without own "
+                "training use the min-distance selection until room profiles are relearned"
+            )
+
+        if sum(removed.values()) == 0:
+            return removed
+
+        # FIX: BUG 4 - Add error handling to prevent silent persistence failures
+        try:
+            await self.correlation_store.async_save(self.correlations, self.room_profiles)
+            self._last_correlation_save = monotonic_time_coarse()
+        except (OSError, TypeError, ValueError):
+            _LOGGER.exception(
+                "Failed to persist room profile reset for %s. Reset is active in memory but may not survive restart.",
+                ", ".join(area_ids),
+            )
+
+        return removed
 
     # def button_created(self, address):
     #     """Receives report from number platform that sensors have been set up."""
@@ -2118,6 +2066,14 @@ class BermudaDataUpdateCoordinator(DataUpdateCoordinator[Any]):
     #             CONFDATA_SCANNERS: confdata_scanners,
     #         },
     #     )
+
+    async def service_reset_room_auto_learning(self, call: ServiceCall) -> ServiceResponse:
+        """
+        Remove auto-learned data from the shared room profiles of the given areas.
+
+        Delegates to the service handler for actual implementation.
+        """
+        return await self.service_handler.async_reset_room_auto_learning(call)
 
     async def service_dump_devices(self, call: ServiceCall) -> ServiceResponse:
         """

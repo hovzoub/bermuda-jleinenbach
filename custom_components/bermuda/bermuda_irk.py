@@ -112,7 +112,7 @@ class BermudaIrkManager:
         Check for expired MACs and expunge them.
 
         We cannot know if an old MAC will return, so we keep them around for the
-        max permissable time (according to the Bluetooth spec), then let them go.
+        max permissible time (according to the Bluetooth spec), then let them go.
         """
         nowstamp = monotonic_time_coarse()
         expired = [macirk.mac for macirk in self._macs.values() if macirk.expires < nowstamp]
@@ -317,6 +317,10 @@ class BermudaIrkManager:
                 self._irk_callbacks.pop(irk, None)
 
         return _unsubscribe
+
+    def known_irks_hex(self) -> tuple[str, ...]:
+        """Return every known IRK as lower-case hex, for the redaction list."""
+        return tuple(irk.hex() for irk in tuple(self._irks))
 
     def get_diagnostics_no_redactions(self) -> dict[str, Any]:
         """Return diagnostic info. Make sure to run redactions over the results."""

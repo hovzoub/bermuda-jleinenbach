@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING, Any
 
-import voluptuous as vol
+import probatio as vol
 from bluetooth_data_tools import monotonic_time_coarse
 from homeassistant import config_entries
 from homeassistant.config_entries import OptionsFlowWithConfigEntry
@@ -733,7 +733,7 @@ class BermudaOptionsFlowHandler(OptionsFlowWithConfigEntry):
         devreg = dr.async_get(self.hass)
         device = devreg.async_get(registry_id)
         device_address = None
-        if device is not None:
+        if device is not None and not isinstance(device, dr.ChildDeviceEntry):
             # First, check connections for standard BLE devices
             for connection in device.connections:
                 if connection[0] in {
